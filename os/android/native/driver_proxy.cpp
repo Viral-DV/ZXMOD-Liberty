@@ -8,6 +8,34 @@
 #include <sys/stat.h>
 #include <limits.h>
 
+#include <signal.h>
+#include <ucontext.h>
+#include <android/log.h>
+
+namespace {
+void on_segv(int sig, siginfo_t* si, void* uc_) {
+  auto* uc = static_cast<ucontext_t*>(uc_);
+  auto& m = uc->uc_mcontext;
+  __android_log_print(
+      ANDROID_LOG_ERROR, "LibertyCrash",
+      "SEGV addr=%p code=%d pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx",
+      si->si_addr, si->si_code,
+      static_cast<unsigned long long>(m.pc),
+      static_cast<unsigned long long>(m.regs[30]),
+      static_cast<unsigned long long>(m.regs[0]),
+      static_cast<unsigned long long>(m.regs[1]),
+      static_cast<unsigned long long>(m.regs[2]));
+  signal(sig, SIG_DFL);
+}
+
+void install_crash_probe() {
+  struct sigaction sa{};
+  sa.sa_sigaction = on_segv;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigaction(SIGSEGV, &sa, nullptr);
+}
+} // namespace
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -384,7 +412,10 @@ bool Probe(std::string& devices, std::string& error) {
 }
 } // namespace
 
-EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }
+EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
+  install_crash_probe();
+  return JNI_VERSION_1_6;
+}
 
 EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeInit(
     JNIEnv* env, jclass, jstring native_dir_value, jstring driver_dir_value,
