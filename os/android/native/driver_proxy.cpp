@@ -10,29 +10,143 @@
 
 #include <signal.h>
 #include <ucontext.h>
-#include <android/log.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
+// ---- SIGSEGV probe (diagnostics only) -------------------------------------
+// Logs fault address, registers and the matching /proc/self/maps entry, then
+// hands the signal to whatever handler was installed before us.
+struct sigaction g_prev_segv;
+std::atomic<bool> g_have_prev{false};
+std::atomic<bool> g_watch_started{false};
+char g_maps_buf[262144];
+
+void probe_emit(const char* text, size_t len) {
+  __android_log_write(ANDROID_LOG_ERROR, "SegvProbe", text);
+  int fd = open("/storage/emulated/0/Android/data/com.libertyrecomp/files/segv_probe.txt",
+                O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0) {
+    (void)!write(fd, text, len);
+    (void)!write(fd, "\n", 1);
+    close(fd);
+  }
+}
+
+void probe_maps(unsigned long long addr) {
+  int fd = open("/proc/self/maps", O_RDONLY);
+  if (fd < 0) return;
+  size_t used = 0;
+  for (;;) {
+    ssize_t r = read(fd, g_maps_buf + used, sizeof(g_maps_buf) - 1 - used);
+    if (r <= 0) break;
+    used += static_cast<size_t>(r);
+    if (used >= sizeof(g_maps_buf) - 1) break;
+  }
+  close(fd);
+  g_maps_buf[used] = 0;
+  char prev_line[256] = "";
+  bool found = false;
+  for (char* line = g_maps_buf; line && *line;) {
+    char* next = strchr(line, '\n');
+    if (next) *next = 0;
+    unsigned long long lo = 0, hi = 0;
+    if (sscanf(line, "%llx-%llx", &lo, &hi) == 2) {
+      if (addr >= lo && addr < hi) {
+        char out[400];
+        int n = snprintf(out, sizeof(out), "MAPS hit : %.300s", line);
+        probe_emit(out, static_cast<size_t>(n));
+        found = true;
+        break;
+      }
+      if (lo > addr) break;
+      snprintf(prev_line, sizeof(prev_line), "%s", line);
+    }
+    line = next ? next + 1 : nullptr;
+  }
+  if (!found) {
+    char out[400];
+    int n = snprintf(out, sizeof(out), "MAPS miss: addr not mapped; nearest below: %.250s", prev_line);
+    probe_emit(out, static_cast<size_t>(n));
+  }
+}
+
 void on_segv(int sig, siginfo_t* si, void* uc_) {
   auto* uc = static_cast<ucontext_t*>(uc_);
   auto& m = uc->uc_mcontext;
-  __android_log_print(
-      ANDROID_LOG_ERROR, "LibertyCrash",
-      "SEGV addr=%p code=%d pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx",
+  char buf[1024];
+  const int n = snprintf(buf, sizeof(buf),
+      "SEGV addr=%p code=%d fault=%llx tid=%d pc=%llx lr=%llx sp=%llx "
+      "x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx",
       si->si_addr, si->si_code,
-      static_cast<unsigned long long>(m.pc),
-      static_cast<unsigned long long>(m.regs[30]),
-      static_cast<unsigned long long>(m.regs[0]),
-      static_cast<unsigned long long>(m.regs[1]),
-      static_cast<unsigned long long>(m.regs[2]));
-  signal(sig, SIG_DFL);
+      static_cast<unsigned long long>(m.fault_address), static_cast<int>(gettid()),
+      static_cast<unsigned long long>(m.pc), static_cast<unsigned long long>(m.regs[30]),
+      static_cast<unsigned long long>(m.sp),
+      static_cast<unsigned long long>(m.regs[0]), static_cast<unsigned long long>(m.regs[1]),
+      static_cast<unsigned long long>(m.regs[2]), static_cast<unsigned long long>(m.regs[3]),
+      static_cast<unsigned long long>(m.regs[4]), static_cast<unsigned long long>(m.regs[5]),
+      static_cast<unsigned long long>(m.regs[8]));
+  probe_emit(buf, static_cast<size_t>(n));
+  probe_maps(reinterpret_cast<unsigned long long>(si->si_addr));
+
+  if (g_have_prev.load()) {
+    if ((g_prev_segv.sa_flags & SA_SIGINFO) && g_prev_segv.sa_sigaction &&
+        g_prev_segv.sa_sigaction != on_segv) {
+      g_prev_segv.sa_sigaction(sig, si, uc_);
+      return;
+    }
+    if (!(g_prev_segv.sa_flags & SA_SIGINFO) && g_prev_segv.sa_handler != SIG_DFL &&
+        g_prev_segv.sa_handler != SIG_IGN) {
+      g_prev_segv.sa_handler(sig);
+      return;
+    }
+  }
+  signal(sig, SIG_DFL);  // re-fault with the default action
 }
 
 void install_crash_probe() {
-  struct sigaction sa{};
+  struct sigaction cur;
+  memset(&cur, 0, sizeof(cur));
+  if (sigaction(SIGSEGV, nullptr, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
+      cur.sa_sigaction == on_segv) return;  // already ours
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = on_segv;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-  sigaction(SIGSEGV, &sa, nullptr);
+  sigemptyset(&sa.sa_mask);
+  struct sigaction old;
+  memset(&old, 0, sizeof(old));
+  if (sigaction(SIGSEGV, &sa, &old) == 0) {
+    if (!((old.sa_flags & SA_SIGINFO) && old.sa_sigaction == on_segv)) {
+      g_prev_segv = old;
+      g_have_prev.store(true);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "SegvProbe", "probe installed (prev handler: %s)",
+                        g_have_prev.load() ? "yes" : "none");
+  }
+}
+
+// The engine runtime may install its own SIGSEGV handler after us; keep checking
+// and re-install (chaining to whatever replaced us).
+void* probe_watch(void*) {
+  for (;;) {
+    usleep(200000);
+    install_crash_probe();
+  }
+  return nullptr;
+}
+
+void start_probe_watch() {
+  bool expected = false;
+  if (g_watch_started.compare_exchange_strong(expected, true)) {
+    pthread_t t;
+    if (pthread_create(&t, nullptr, probe_watch, nullptr) == 0) pthread_detach(t);
+  }
 }
 } // namespace
 
@@ -414,6 +528,7 @@ bool Probe(std::string& devices, std::string& error) {
 
 EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
   install_crash_probe();
+  start_probe_watch();
   return JNI_VERSION_1_6;
 }
 
@@ -547,6 +662,8 @@ EXPORT jstring JNICALL Java_com_libertyrecomp_DriverBridge_nativeStatus(JNIEnv* 
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
     const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator, VkInstance* instance) {
+  install_crash_probe();
+  start_probe_watch();
   if (!g_ready.load(std::memory_order_acquire)) return VK_ERROR_INITIALIZATION_FAILED;
   const auto create = Get<PFN_vkCreateInstance>(VK_NULL_HANDLE, "vkCreateInstance");
   const VkResult result = create(info, allocator, instance);
