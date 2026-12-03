@@ -38,6 +38,56 @@ void probe_emit(const char* text, size_t len) {
   }
 }
 
+char g_chunk[65536];
+const char* g_line_ptr[8192];
+
+long probe_count_lines(const char* path) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  long lines = 0;
+  for (;;) {
+    ssize_t r = read(fd, g_chunk, sizeof(g_chunk));
+    if (r <= 0) break;
+    for (ssize_t i = 0; i < r; ++i) if (g_chunk[i] == '\n') ++lines;
+  }
+  close(fd);
+  return lines;
+}
+
+void probe_system_info() {
+  char out[300];
+  int n = snprintf(out, sizeof(out), "SYS maps_lines=%ld", probe_count_lines("/proc/self/maps"));
+  probe_emit(out, static_cast<size_t>(n));
+  int fd = open("/proc/sys/vm/max_map_count", O_RDONLY);
+  if (fd >= 0) {
+    char v[32] = {0};
+    ssize_t r = read(fd, v, sizeof(v) - 1);
+    close(fd);
+    if (r > 0) {
+      if (v[r - 1] == '\n') v[r - 1] = 0;
+      n = snprintf(out, sizeof(out), "SYS max_map_count=%s", v);
+      probe_emit(out, static_cast<size_t>(n));
+    }
+  }
+  fd = open("/proc/self/status", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t r = read(fd, g_chunk, sizeof(g_chunk) - 1);
+    close(fd);
+    if (r > 0) {
+      g_chunk[r] = 0;
+      for (char* line = g_chunk; line && *line;) {
+        char* next = strchr(line, '\n');
+        if (next) *next = 0;
+        if (!strncmp(line, "VmSize", 6) || !strncmp(line, "VmRSS", 5) || !strncmp(line, "Threads", 7)) {
+          n = snprintf(out, sizeof(out), "SYS %.200s", line);
+          probe_emit(out, static_cast<size_t>(n));
+        }
+        line = next ? next + 1 : nullptr;
+      }
+    }
+  }
+}
+
 void probe_maps(unsigned long long addr) {
   int fd = open("/proc/self/maps", O_RDONLY);
   if (fd < 0) return;
@@ -50,28 +100,31 @@ void probe_maps(unsigned long long addr) {
   }
   close(fd);
   g_maps_buf[used] = 0;
-  char prev_line[256] = "";
-  bool found = false;
-  for (char* line = g_maps_buf; line && *line;) {
-    char* next = strchr(line, '\n');
-    if (next) *next = 0;
-    unsigned long long lo = 0, hi = 0;
-    if (sscanf(line, "%llx-%llx", &lo, &hi) == 2) {
-      if (addr >= lo && addr < hi) {
-        char out[400];
-        int n = snprintf(out, sizeof(out), "MAPS hit : %.300s", line);
-        probe_emit(out, static_cast<size_t>(n));
-        found = true;
-        break;
-      }
-      if (lo > addr) break;
-      snprintf(prev_line, sizeof(prev_line), "%s", line);
-    }
-    line = next ? next + 1 : nullptr;
+  size_t nl = 0;
+  for (char* p = g_maps_buf; p && *p && nl < 8192;) {
+    g_line_ptr[nl++] = p;
+    char* e = strchr(p, '\n');
+    if (!e) break;
+    *e = 0;
+    p = e + 1;
   }
-  if (!found) {
-    char out[400];
-    int n = snprintf(out, sizeof(out), "MAPS miss: addr not mapped; nearest below: %.250s", prev_line);
+  long hit = -1, below = -1;
+  for (size_t i = 0; i < nl; ++i) {
+    unsigned long long lo = 0, hi = 0;
+    if (sscanf(g_line_ptr[i], "%llx-%llx", &lo, &hi) != 2) continue;
+    if (addr >= lo && addr < hi) { hit = static_cast<long>(i); break; }
+    if (lo > addr) break;
+    below = static_cast<long>(i);
+  }
+  const long center = hit >= 0 ? hit : below;
+  char out[400];
+  int n = snprintf(out, sizeof(out), "MAPS %s (lines parsed: %zu)", hit >= 0 ? "hit" : "miss", nl);
+  probe_emit(out, static_cast<size_t>(n));
+  if (center < 0) return;
+  const long from = center > 6 ? center - 6 : 0;
+  const long to = center + 6 < static_cast<long>(nl) ? center + 6 : static_cast<long>(nl) - 1;
+  for (long i = from; i <= to; ++i) {
+    n = snprintf(out, sizeof(out), "MAPS %c %.330s", i == hit ? '>' : ' ', g_line_ptr[i]);
     probe_emit(out, static_cast<size_t>(n));
   }
 }
@@ -92,6 +145,7 @@ void on_segv(int sig, siginfo_t* si, void* uc_) {
       static_cast<unsigned long long>(m.regs[4]), static_cast<unsigned long long>(m.regs[5]),
       static_cast<unsigned long long>(m.regs[8]));
   probe_emit(buf, static_cast<size_t>(n));
+  probe_system_info();
   probe_maps(reinterpret_cast<unsigned long long>(si->si_addr));
 
   if (g_have_prev.load()) {
