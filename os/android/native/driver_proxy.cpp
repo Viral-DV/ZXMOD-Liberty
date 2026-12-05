@@ -12,6 +12,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <atomic>
 #include <cstdio>
@@ -129,24 +131,90 @@ void probe_maps(unsigned long long addr) {
   }
 }
 
+std::atomic_flag g_probe_lock = ATOMIC_FLAG_INIT;
+std::atomic<bool> g_dumped{false};
+std::atomic<int> g_recoveries{0};
+constexpr int kMaxRecoveries = 256;
+
+// Experimental workaround: the engine runtime keeps guest RAM as an ashmem mapping
+// ("xenia_memory_*") and leaves uncommitted holes as PROT_NONE. If the game reads
+// into such a hole, open that part read/write (it is zero-filled) and retry the
+// instruction instead of crashing.
+bool probe_try_recover(unsigned long long addr) {
+  if (g_recoveries.load() >= kMaxRecoveries) return false;
+  int fd = open("/proc/self/maps", O_RDONLY);
+  if (fd < 0) return false;
+  size_t used = 0;
+  for (;;) {
+    ssize_t r = read(fd, g_maps_buf + used, sizeof(g_maps_buf) - 1 - used);
+    if (r <= 0) break;
+    used += static_cast<size_t>(r);
+    if (used >= sizeof(g_maps_buf) - 1) break;
+  }
+  close(fd);
+  g_maps_buf[used] = 0;
+  for (char* line = g_maps_buf; line && *line;) {
+    char* next = strchr(line, '\n');
+    if (next) *next = 0;
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {0};
+    if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3) {
+      if (addr >= lo && addr < hi) {
+        if (!strstr(line, "xenia_memory") || perms[0] != '-' || perms[1] != '-' || perms[2] != '-')
+          return false;
+        unsigned long long start = addr & ~0xFFFFull;
+        if (start < lo) start = lo;
+        unsigned long long len = hi - start;
+        if (len > 0x100000ull) len = 0x100000ull;
+        const int rc = mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(len),
+                                PROT_READ | PROT_WRITE);
+        const int err = errno;
+        char out[256];
+        const int n = snprintf(out, sizeof(out),
+                               "RECOVER #%d: mprotect RW %llx-%llx for fault %llx -> %s (errno=%d)",
+                               g_recoveries.load() + 1, start, start + len, addr,
+                               rc == 0 ? "ok" : "FAILED", rc == 0 ? 0 : err);
+        probe_emit(out, static_cast<size_t>(n));
+        if (rc != 0) return false;
+        g_recoveries.fetch_add(1);
+        return true;
+      }
+      if (lo > addr) return false;
+    }
+    line = next ? next + 1 : nullptr;
+  }
+  return false;
+}
+
 void on_segv(int sig, siginfo_t* si, void* uc_) {
   auto* uc = static_cast<ucontext_t*>(uc_);
   auto& m = uc->uc_mcontext;
-  char buf[1024];
-  const int n = snprintf(buf, sizeof(buf),
-      "SEGV addr=%p code=%d fault=%llx tid=%d pc=%llx lr=%llx sp=%llx "
-      "x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx",
-      si->si_addr, si->si_code,
-      static_cast<unsigned long long>(m.fault_address), static_cast<int>(gettid()),
-      static_cast<unsigned long long>(m.pc), static_cast<unsigned long long>(m.regs[30]),
-      static_cast<unsigned long long>(m.sp),
-      static_cast<unsigned long long>(m.regs[0]), static_cast<unsigned long long>(m.regs[1]),
-      static_cast<unsigned long long>(m.regs[2]), static_cast<unsigned long long>(m.regs[3]),
-      static_cast<unsigned long long>(m.regs[4]), static_cast<unsigned long long>(m.regs[5]),
-      static_cast<unsigned long long>(m.regs[8]));
-  probe_emit(buf, static_cast<size_t>(n));
-  probe_system_info();
-  probe_maps(reinterpret_cast<unsigned long long>(si->si_addr));
+  while (g_probe_lock.test_and_set(std::memory_order_acquire)) {}
+  const unsigned long long addr = reinterpret_cast<unsigned long long>(si->si_addr);
+
+  if (!g_dumped.exchange(true)) {
+    char buf[1024];
+    const int n = snprintf(buf, sizeof(buf),
+        "SEGV addr=%p code=%d fault=%llx tid=%d pc=%llx lr=%llx sp=%llx "
+        "x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx",
+        si->si_addr, si->si_code,
+        static_cast<unsigned long long>(m.fault_address), static_cast<int>(gettid()),
+        static_cast<unsigned long long>(m.pc), static_cast<unsigned long long>(m.regs[30]),
+        static_cast<unsigned long long>(m.sp),
+        static_cast<unsigned long long>(m.regs[0]), static_cast<unsigned long long>(m.regs[1]),
+        static_cast<unsigned long long>(m.regs[2]), static_cast<unsigned long long>(m.regs[3]),
+        static_cast<unsigned long long>(m.regs[4]), static_cast<unsigned long long>(m.regs[5]),
+        static_cast<unsigned long long>(m.regs[8]));
+    probe_emit(buf, static_cast<size_t>(n));
+    probe_system_info();
+    probe_maps(addr);
+  }
+
+  if (si->si_code == SEGV_ACCERR && probe_try_recover(addr)) {
+    g_probe_lock.clear(std::memory_order_release);
+    return;  // retry the faulting instruction
+  }
+  g_probe_lock.clear(std::memory_order_release);
 
   if (g_have_prev.load()) {
     if ((g_prev_segv.sa_flags & SA_SIGINFO) && g_prev_segv.sa_sigaction &&
